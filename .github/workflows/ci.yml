@@ -33,7 +33,7 @@ jobs:
   plan:
     name: plan
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     permissions:
       actions: read # Read workflow-run metadata and referenced workflows.
       contents: read # Bare-fetch default branch and candidate commits.
