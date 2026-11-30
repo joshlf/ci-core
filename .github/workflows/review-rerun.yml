@@ -12,10 +12,10 @@ on:
 permissions: {}
 
 env:
-  CORE_ARCHIVE_RELEASE_URL_X86_64: https://github.com/joshlf/ci-core/releases/download/v0.1.7/ci-core-x86_64-unknown-linux-musl.tar.zst
-  CORE_ARCHIVE_SHA256_X86_64: f63b3b86eec2707833a4f01ea7de995483017a8dc14ef784e9610a1a4f72fa94
-  CORE_ARCHIVE_RELEASE_URL_AARCH64: https://github.com/joshlf/ci-core/releases/download/v0.1.7/ci-core-aarch64-unknown-linux-musl.tar.zst
-  CORE_ARCHIVE_SHA256_AARCH64: d5267c28dda8f2180f5e3aa729766106746d7944e3fb22cba2819779b067fb69
+  CORE_ARCHIVE_RELEASE_URL_X86_64: https://github.com/joshlf/ci-core/releases/download/v0.1.8/ci-core-x86_64-unknown-linux-musl.tar.zst
+  CORE_ARCHIVE_SHA256_X86_64: a10ef126acc672076fa0306b3423a7c4d297b8bae4221123b7534b638d9d72b6
+  CORE_ARCHIVE_RELEASE_URL_AARCH64: https://github.com/joshlf/ci-core/releases/download/v0.1.8/ci-core-aarch64-unknown-linux-musl.tar.zst
+  CORE_ARCHIVE_SHA256_AARCH64: 5ead5e7ab717f730a3fe4289e75df5c44503e5e0dfef0cde1cfd18478aaf0a5c
   CORE_ARCHIVE_GHCR_REPO: joshlf/ci-core/release-archive
 
 jobs:
