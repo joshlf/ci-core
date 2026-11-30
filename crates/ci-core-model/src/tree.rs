@@ -1,7 +1,7 @@
 //! Read-only `SourceTree` abstraction, multi-hop symlink confinement
 //! validators, glob selector evaluation, and `TreeMerkle` hashing.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use globset::{Glob, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
@@ -12,6 +12,30 @@ use crate::types::{GitOid, RepoRelPath, Sha256Digest, TypeError};
 
 /// Maximum symlink indirection depth before rejecting as a cycle or chain bomb.
 const MAX_SYMLINK_HOPS: usize = 64;
+/// Upper bound per cached blob in `CachingSourceTree::read_blob`.
+const MAX_CACHED_BLOB_BYTES: usize = 2 * 1024 * 1024;
+/// Total memory budget for cached blob payloads in one `CachingSourceTree`.
+const MAX_TOTAL_CACHED_BLOB_BYTES: usize = 64 * 1024 * 1024;
+
+/// Domain-typed cryptographic identity for a regular file's contents.
+///
+/// Every identity must be a deterministic function of the file's raw bytes:
+/// `diff_trees_paths` treats equal same-variant identities as identical
+/// contents and unequal same-variant identities as changed contents, without
+/// reading either blob. Identities of different variants are never compared;
+/// such pairs fall back to comparing bytes.
+///
+/// Treating equal `GitOid`s as equal bytes relies on Git's object hash
+/// resisting collisions. `ci-core plan` builds every compared tree from one
+/// hardened object store, so this assumption is the same one Git itself
+/// makes when it deduplicates objects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlobIdentity {
+    /// Git blob object ID (`blob <len>\0<bytes>`).
+    GitOid(GitOid),
+    /// Raw SHA-256 digest of file bytes.
+    Sha256(Sha256Digest),
+}
 
 /// Directory entry classification under `lstat` (non-symlink-following)
 /// semantics.
@@ -147,6 +171,12 @@ pub trait SourceTree {
         Ok(Sha256Digest::hash_bytes(&self.read_blob(path)?))
     }
 
+    /// Returns an optional domain-typed content identifier for the regular
+    /// file at `path` (`None` if unknown or not a regular file).
+    fn blob_identity(&self, _path: &RepoRelPath) -> Option<BlobIdentity> {
+        None
+    }
+
     /// Returns the `lstat` `EntryKind` at `path`, distinguishing real
     /// directories from leaf entries.
     fn kind_of(&self, path: &RepoRelPath) -> Result<Option<EntryKind>, TreeError> {
@@ -178,12 +208,14 @@ pub struct CachingSourceTree<'a> {
     entries: RefCell<HashMap<RepoRelPath, Option<TreeEntry>>>,
     dirs: RefCell<DirListingCache>,
     kinds: RefCell<HashMap<RepoRelPath, Option<EntryKind>>>,
+    blobs: RefCell<HashMap<RepoRelPath, Vec<u8>>>,
+    cached_blob_bytes: Cell<usize>,
     blob_hashes: RefCell<HashMap<RepoRelPath, Sha256Digest>>,
 }
 
 impl<'a> CachingSourceTree<'a> {
-    /// Wraps `inner` with per-path metadata, directory-listing, and SHA-256
-    /// memoization.
+    /// Wraps `inner` with per-path metadata, directory-listing, bounded blob,
+    /// and SHA-256 memoization.
     pub fn new(inner: &'a dyn SourceTree) -> Self {
         Self {
             inner,
@@ -191,6 +223,8 @@ impl<'a> CachingSourceTree<'a> {
             entries: RefCell::new(HashMap::new()),
             dirs: RefCell::new(HashMap::new()),
             kinds: RefCell::new(HashMap::new()),
+            blobs: RefCell::new(HashMap::new()),
+            cached_blob_bytes: Cell::new(0),
             blob_hashes: RefCell::new(HashMap::new()),
         }
     }
@@ -217,11 +251,22 @@ impl SourceTree for CachingSourceTree<'_> {
     }
 
     fn read_blob(&self, path: &RepoRelPath) -> Result<Vec<u8>, TreeError> {
+        if let Some(cached) = self.blobs.borrow().get(path) {
+            return Ok(cached.clone());
+        }
         let bytes = self.inner.read_blob(path)?;
         self.blob_hashes
             .borrow_mut()
             .entry(path.clone())
             .or_insert_with(|| Sha256Digest::hash_bytes(&bytes));
+        if bytes.len() <= MAX_CACHED_BLOB_BYTES
+            && self.cached_blob_bytes.get().saturating_add(bytes.len())
+                <= MAX_TOTAL_CACHED_BLOB_BYTES
+        {
+            self.cached_blob_bytes
+                .set(self.cached_blob_bytes.get() + bytes.len());
+            self.blobs.borrow_mut().insert(path.clone(), bytes.clone());
+        }
         Ok(bytes)
     }
 
@@ -229,9 +274,18 @@ impl SourceTree for CachingSourceTree<'_> {
         if let Some(&h) = self.blob_hashes.borrow().get(path) {
             return Ok(h);
         }
+        if let Some(cached) = self.blobs.borrow().get(path) {
+            let h = Sha256Digest::hash_bytes(cached);
+            self.blob_hashes.borrow_mut().insert(path.clone(), h);
+            return Ok(h);
+        }
         let h = self.inner.blob_sha256(path)?;
         self.blob_hashes.borrow_mut().insert(path.clone(), h);
         Ok(h)
+    }
+
+    fn blob_identity(&self, path: &RepoRelPath) -> Option<BlobIdentity> {
+        self.inner.blob_identity(path)
     }
 
     fn all_paths(&self) -> Result<Vec<RepoRelPath>, TreeError> {

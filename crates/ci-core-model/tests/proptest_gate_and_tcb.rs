@@ -18,12 +18,13 @@ use ci_core_model::engine::{
 use ci_core_model::store::{MergeQueueEntry, MergeQueueEntryState, PrReview, PrReviewState};
 use ci_core_model::tcb::{
     CommitSliceReplayer, PathTrustClass, TcbError, TcbPlan, caller_allowed_effective,
-    classify_under_joined_tcb, compute_effective_tcb, evaluate_merge_group_tcb, evaluate_pr_tcb,
-    has_relevant_review_for_stage2, is_owner_approved, validate_codeowners, validate_workflows,
-    verify_engine_workflows, verify_landed_prefix,
+    classify_under_joined_tcb, compute_effective_tcb, diff_trees_paths, evaluate_merge_group_tcb,
+    evaluate_pr_tcb, has_relevant_review_for_stage2, is_owner_approved, validate_codeowners,
+    validate_workflows, verify_engine_workflows, verify_landed_prefix,
 };
 use ci_core_model::tree::{
-    ConfinedEntry, InMemoryTree, SourceTree, validate_confined_dir, validate_source_closure,
+    BlobIdentity, ConfinedEntry, InMemoryTree, SourceTree, TreeEntry, TreeError,
+    validate_confined_dir, validate_source_closure,
 };
 use ci_core_model::types::{
     AbsUnixPath, CheckId, ControlPlaneTransition, GitOid, ImageId, NonEmptyVec, OutputName, PinId,
@@ -2226,4 +2227,287 @@ fn evaluate_gate_names_failed_checks_and_prepublish_rejects_failed_execute() {
         ),
         Err(GateError::Clause6(_))
     ));
+}
+
+struct CountingIdentityTree {
+    inner: InMemoryTree,
+    identities: BTreeMap<RepoRelPath, BlobIdentity>,
+    blob_reads: std::sync::atomic::AtomicUsize,
+    all_paths_calls: std::sync::atomic::AtomicUsize,
+    read_paths: std::sync::Mutex<BTreeSet<RepoRelPath>>,
+}
+
+impl CountingIdentityTree {
+    fn new(inner: InMemoryTree) -> Self {
+        Self {
+            inner,
+            identities: BTreeMap::new(),
+            blob_reads: std::sync::atomic::AtomicUsize::new(0),
+            all_paths_calls: std::sync::atomic::AtomicUsize::new(0),
+            read_paths: std::sync::Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    fn with_git_oids(mut self) -> Self {
+        for p in self.inner.all_paths().unwrap() {
+            if matches!(
+                self.inner.entry(&p).unwrap(),
+                Some(TreeEntry::Regular { .. })
+            ) {
+                let bytes = self.inner.read_blob(&p).unwrap();
+                let sha = Sha256Digest::hash_bytes(&bytes);
+                let mut g = [0u8; 20];
+                g.copy_from_slice(&sha.as_bytes()[..20]);
+                self.identities
+                    .insert(p, BlobIdentity::GitOid(GitOid::from_bytes(g)));
+            }
+        }
+        self
+    }
+
+    fn blob_reads(&self) -> usize {
+        self.blob_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn all_paths_calls(&self) -> usize {
+        self.all_paths_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn read_paths(&self) -> BTreeSet<RepoRelPath> {
+        self.read_paths.lock().unwrap().clone()
+    }
+}
+
+impl SourceTree for CountingIdentityTree {
+    fn entry(&self, path: &RepoRelPath) -> Result<Option<TreeEntry>, TreeError> {
+        self.inner.entry(path)
+    }
+    fn list_dir(
+        &self,
+        dir: Option<&RepoRelPath>,
+    ) -> Result<Vec<(String, ci_core_model::tree::EntryKind)>, TreeError> {
+        self.inner.list_dir(dir)
+    }
+    fn read_blob(&self, path: &RepoRelPath) -> Result<Vec<u8>, TreeError> {
+        self.blob_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.read_paths.lock().unwrap().insert(path.clone());
+        self.inner.read_blob(path)
+    }
+    fn all_paths(&self) -> Result<Vec<RepoRelPath>, TreeError> {
+        self.all_paths_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.all_paths()
+    }
+    fn blob_identity(&self, path: &RepoRelPath) -> Option<BlobIdentity> {
+        self.identities.get(path).copied()
+    }
+}
+
+#[test]
+fn diff_trees_paths_blob_identity_soundness_and_fallbacks() {
+    let p = |s: &str| RepoRelPath::new(s).unwrap();
+    let shared_id = BlobIdentity::GitOid(oid(S1));
+
+    let mut base = InMemoryTree::new();
+    base.insert_file("unchanged.txt", b"same".to_vec());
+    base.insert_file("mode_flip.txt", b"script".to_vec());
+    base.insert_symlink("sym_target", "old_target");
+    base.insert_symlink("sym_fake_id", "old_target");
+    base.insert_gitlink("submod", oid(C1));
+    base.insert_file("kind_to_sym", b"target".to_vec());
+    base.insert_file("content_edit.txt", b"v1".to_vec());
+    base.insert_file("deleted.txt", b"bye".to_vec());
+    base.insert_file("cross_domain_same.txt", b"cross".to_vec());
+    base.insert_file("cross_domain_diff.txt", b"alpha".to_vec());
+    base.insert_file("fallback_none_same.txt", b"plain".to_vec());
+    base.insert_file("fallback_none_diff.txt", b"one".to_vec());
+
+    let mut head = InMemoryTree::new();
+    head.insert_file("unchanged.txt", b"same".to_vec());
+    head.insert_executable("mode_flip.txt", b"script".to_vec());
+    head.insert_symlink("sym_target", "new_target");
+    head.insert_symlink("sym_fake_id", "new_target");
+    head.insert_gitlink("submod", oid(C2));
+    head.insert_symlink("kind_to_sym", "target");
+    head.insert_file("content_edit.txt", b"v2".to_vec());
+    head.insert_file("added.txt", b"hi".to_vec());
+    head.insert_file("cross_domain_same.txt", b"cross".to_vec());
+    head.insert_file("cross_domain_diff.txt", b"beta".to_vec());
+    head.insert_file("fallback_none_same.txt", b"plain".to_vec());
+    head.insert_file("fallback_none_diff.txt", b"two".to_vec());
+
+    let mut ta = CountingIdentityTree::new(base);
+    let mut tb = CountingIdentityTree::new(head);
+
+    ta.identities.insert(p("unchanged.txt"), shared_id);
+    tb.identities.insert(p("unchanged.txt"), shared_id);
+
+    // Even with identical blob_identity, a mode flip (100644 -> 100755) must NEVER be skipped!
+    ta.identities.insert(p("mode_flip.txt"), shared_id);
+    tb.identities.insert(p("mode_flip.txt"), shared_id);
+
+    // Even if a buggy tree emitted blob_identity on symlinks, entry() mismatch still catches it.
+    ta.identities.insert(p("sym_fake_id"), shared_id);
+    tb.identities.insert(p("sym_fake_id"), shared_id);
+
+    ta.identities
+        .insert(p("content_edit.txt"), BlobIdentity::GitOid(oid(S1)));
+    tb.identities
+        .insert(p("content_edit.txt"), BlobIdentity::GitOid(oid(S2)));
+
+    // Cross-domain GitOid vs Sha256 must NOT compare equal even if raw bytes differ/overlap;
+    // must fall back to read_blob!
+    let sha_a = Sha256Digest::hash_bytes(b"cross");
+    let mut git_20 = [0u8; 20];
+    git_20.copy_from_slice(&sha_a.as_bytes()[..20]);
+    ta.identities.insert(
+        p("cross_domain_same.txt"),
+        BlobIdentity::GitOid(GitOid::from_bytes(git_20)),
+    );
+    tb.identities
+        .insert(p("cross_domain_same.txt"), BlobIdentity::Sha256(sha_a));
+    ta.identities
+        .insert(p("cross_domain_diff.txt"), BlobIdentity::GitOid(oid(C1)));
+    tb.identities.insert(
+        p("cross_domain_diff.txt"),
+        BlobIdentity::Sha256(Sha256Digest::hash_bytes(b"beta")),
+    );
+
+    // Some(id) vs None (non-Git fallback) must fall back to read_blob accurately!
+    ta.identities
+        .insert(p("fallback_none_same.txt"), BlobIdentity::GitOid(oid(C1)));
+    ta.identities
+        .insert(p("fallback_none_diff.txt"), BlobIdentity::GitOid(oid(C1)));
+
+    let diff = diff_trees_paths(&ta, &tb).unwrap();
+    let expected: BTreeSet<RepoRelPath> = [
+        p("mode_flip.txt"),
+        p("sym_target"),
+        p("sym_fake_id"),
+        p("submod"),
+        p("kind_to_sym"),
+        p("content_edit.txt"),
+        p("deleted.txt"),
+        p("added.txt"),
+        p("cross_domain_diff.txt"),
+        p("fallback_none_diff.txt"),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(diff, expected);
+    assert!(!ta.read_paths().contains(&p("unchanged.txt")));
+    assert!(!tb.read_paths().contains(&p("unchanged.txt")));
+    assert!(ta.read_paths().contains(&p("cross_domain_same.txt")));
+    assert!(ta.read_paths().contains(&p("fallback_none_same.txt")));
+    // Unequal same-variant identities report a change without reading bytes.
+    assert!(!ta.read_paths().contains(&p("content_edit.txt")));
+    assert!(!tb.read_paths().contains(&p("content_edit.txt")));
+    // Exactly 4 fallback pairs read: cross_domain_{same,diff}, fallback_none_{same,diff}.
+    assert_eq!(ta.blob_reads(), 4);
+    assert_eq!(tb.blob_reads(), 4);
+}
+
+#[test]
+fn evaluate_merge_group_tcb_caches_diffs_and_tcb_maps() {
+    let base_toml = minimal_checks_toml("");
+    let config_path = RepoRelPath::new("ci/checks.toml").unwrap();
+    let cfg = ChecksConfig::parse_toml(&base_toml, &config_path).unwrap();
+
+    let s0_mem = minimal_repo_tree(&base_toml);
+    let mut s1_mem = s0_mem.clone();
+    s1_mem.insert_file("src/a.rs", b"pub fn a() {}\n".to_vec());
+    let mut s2_mem = s1_mem.clone();
+    s2_mem.insert_file("ci/scripts/run.sh", b"#!/bin/sh\necho ok\n".to_vec());
+    let mut s3_mem = s2_mem.clone();
+    s3_mem.insert_file("src/b.rs", b"pub fn b() {}\n".to_vec());
+
+    let s0 = CountingIdentityTree::new(s0_mem.clone()).with_git_oids();
+    let s1 = CountingIdentityTree::new(s1_mem.clone()).with_git_oids();
+    let s2 = CountingIdentityTree::new(s2_mem.clone()).with_git_oids();
+    let s3 = CountingIdentityTree::new(s3_mem.clone()).with_git_oids();
+
+    let o0 = oid("1000000000000000000000000000000000000000");
+    let o1 = oid("2000000000000000000000000000000000000000");
+    let o2 = oid("3000000000000000000000000000000000000000");
+    let o3 = oid("4000000000000000000000000000000000000000");
+
+    let entries = vec![
+        MergeQueueEntry {
+            pr_number: 11,
+            head_oid: oid(C1),
+            base_oid: Some(o0),
+            state: MergeQueueEntryState::Locked,
+        },
+        MergeQueueEntry {
+            pr_number: 12,
+            head_oid: oid(C2),
+            base_oid: Some(o1),
+            state: MergeQueueEntryState::Locked,
+        },
+        MergeQueueEntry {
+            pr_number: 13,
+            head_oid: oid(C3),
+            base_oid: Some(o2),
+            state: MergeQueueEntryState::Locked,
+        },
+    ];
+    let mut steps = BTreeMap::new();
+    steps.insert((0, 11), 1);
+    steps.insert((1, 12), 1);
+    steps.insert((2, 13), 1);
+    let replayer = MapSliceReplayer { steps };
+
+    let res_fast = evaluate_merge_group_tcb(
+        &config_path,
+        &cfg,
+        &[&s0, &s1, &s2, &s3],
+        &[o0, o1, o2, o3],
+        &[o0],
+        &entries,
+        &replayer,
+        &|pr| {
+            let head = entries.iter().find(|e| e.pr_number == pr).unwrap().head_oid;
+            Ok(vec![PrReview {
+                review_id: 1,
+                user_id: 10,
+                state: PrReviewState::Approved,
+                commit_id: Some(head),
+                body: String::new(),
+                submitted_at: UnixSecs(100),
+            }])
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        res_fast,
+        TcbPlan::RequiresOwnerApproval {
+            required_prs: NonEmptyVec::singleton((12, oid(C2))),
+            control_plane_transition: None,
+        }
+    );
+
+    // Every tree's `all_paths()` must run at most once due to `CachingSourceTree`,
+    // and `src/lib.rs` (unchanged across all trees) must never be `read_blob`-ed in diffs.
+    for (idx, t) in [&s0, &s1, &s2, &s3].iter().enumerate() {
+        assert_eq!(
+            t.all_paths_calls(),
+            1,
+            "tree S_{idx} called all_paths {} times instead of 1",
+            t.all_paths_calls()
+        );
+        assert!(
+            !t.read_paths()
+                .contains(&RepoRelPath::new("src/lib.rs").unwrap()),
+            "unchanged src/lib.rs must not be read on tree S_{idx}"
+        );
+    }
+    // `s1` only changed `src/a.rs` (on s1 vs s0) and `s2` changed `ci/scripts/run.sh`;
+    // `s0` reads `ci/checks.toml` once (+ pin/workflows at S_3), never full repo!
+    assert!(
+        s0.blob_reads() <= 3,
+        "expected <= 3 blob reads on S_0, got {}",
+        s0.blob_reads()
+    );
 }
