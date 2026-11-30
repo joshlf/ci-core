@@ -3,16 +3,19 @@
 //! commit-slice replay, and symmetric `CODEOWNERS` error lookup.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use ci_core_model::config::ChecksConfig;
 use ci_core_model::store::{GitHubApi, MergeMethod, MergeQueueEntry};
 use ci_core_model::tcb::CommitSliceReplayer;
-use ci_core_model::tree::{EntryKind, SourceTree, TreeEntry, TreeError};
+use ci_core_model::tree::{BlobIdentity, EntryKind, SourceTree, TreeEntry, TreeError};
 use ci_core_model::types::{CallerMode, GitOid, RepoRelPath};
 use thiserror::Error;
 
@@ -35,6 +38,129 @@ pub enum GitError {
     Tree(#[from] TreeError),
 }
 
+const MAX_GIT_BLOB_BYTES: usize = 256 * 1024 * 1024;
+
+struct CatFileBatch {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl fmt::Debug for CatFileBatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CatFileBatch")
+            .field("pid", &self.child.id())
+            .finish()
+    }
+}
+
+impl Drop for CatFileBatch {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl CatFileBatch {
+    fn spawn(git_dir: &Path) -> Result<Self, GitError> {
+        let mut child = HardenedBareGit::base_command(git_dir)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| GitError::Command {
+                cmd: "git cat-file --batch".to_owned(),
+                reason: e.to_string(),
+            })?;
+        let stdin = child.stdin.take().ok_or_else(|| GitError::Command {
+            cmd: "git cat-file --batch".to_owned(),
+            reason: "missing piped stdin".to_owned(),
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| GitError::Command {
+            cmd: "git cat-file --batch".to_owned(),
+            reason: "missing piped stdout".to_owned(),
+        })?;
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+        })
+    }
+
+    fn read_blob(&mut self, oid: &GitOid) -> Result<Vec<u8>, GitError> {
+        let oid_hex = oid.to_hex();
+        let stdin = self.stdin.as_mut().ok_or_else(|| GitError::Command {
+            cmd: "git cat-file --batch".to_owned(),
+            reason: "batch stdin closed".to_owned(),
+        })?;
+        writeln!(stdin, "{oid_hex}").map_err(|e| GitError::Command {
+            cmd: "git cat-file --batch".to_owned(),
+            reason: e.to_string(),
+        })?;
+        stdin.flush().map_err(|e| GitError::Command {
+            cmd: "git cat-file --batch".to_owned(),
+            reason: e.to_string(),
+        })?;
+
+        let mut hdr = String::new();
+        let hdr_len = self
+            .stdout
+            .read_line(&mut hdr)
+            .map_err(|e| GitError::Command {
+                cmd: "git cat-file --batch".to_owned(),
+                reason: e.to_string(),
+            })?;
+        if hdr_len == 0 {
+            return Err(GitError::Parse(format!(
+                "unexpected EOF from git cat-file --batch for `{oid_hex}`"
+            )));
+        }
+        let parts: Vec<&str> = hdr
+            .trim_end_matches(['\r', '\n'])
+            .split_whitespace()
+            .collect();
+        if parts.len() != 3 || parts[0] != oid_hex || parts[1] != "blob" {
+            return Err(GitError::Parse(format!(
+                "unexpected git cat-file --batch header for `{oid_hex}`: {:?}",
+                hdr.trim_end()
+            )));
+        }
+        let size: usize = parts[2].parse().map_err(|e| {
+            GitError::Parse(format!(
+                "invalid blob size `{}` for `{oid_hex}`: {e}",
+                parts[2]
+            ))
+        })?;
+        if size > MAX_GIT_BLOB_BYTES {
+            return Err(GitError::Parse(format!(
+                "blob `{oid_hex}` size {size} exceeds {MAX_GIT_BLOB_BYTES} byte cap"
+            )));
+        }
+        let mut buf = vec![0u8; size];
+        self.stdout
+            .read_exact(&mut buf)
+            .map_err(|e| GitError::Command {
+                cmd: "git cat-file --batch".to_owned(),
+                reason: e.to_string(),
+            })?;
+        let mut nl = [0u8; 1];
+        self.stdout
+            .read_exact(&mut nl)
+            .map_err(|e| GitError::Command {
+                cmd: "git cat-file --batch".to_owned(),
+                reason: e.to_string(),
+            })?;
+        if nl[0] != b'\n' {
+            return Err(GitError::Parse(format!(
+                "missing trailing newline after blob `{oid_hex}`"
+            )));
+        }
+        Ok(buf)
+    }
+}
+
 /// Hardened bare Git repository wrapper (`$RUNNER_TEMP/ci-core-bare.git` or an
 /// existing `.git` object store).
 ///
@@ -47,6 +173,7 @@ pub struct HardenedBareGit {
     git_dir: PathBuf,
     remote_url: Option<String>,
     auth_token: Option<String>,
+    batch_cat_file: Arc<Mutex<Option<CatFileBatch>>>,
 }
 
 impl HardenedBareGit {
@@ -81,6 +208,7 @@ impl HardenedBareGit {
             git_dir: dir,
             remote_url,
             auth_token,
+            batch_cat_file: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -97,6 +225,7 @@ impl HardenedBareGit {
             git_dir: dir,
             remote_url: None,
             auth_token: None,
+            batch_cat_file: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -165,6 +294,22 @@ impl HardenedBareGit {
             });
         }
         Ok(out.stdout)
+    }
+
+    /// Reads raw Git blob bytes for `oid` via a shared persistent `git cat-file --batch`
+    /// helper process, respawning on stream/framing errors.
+    pub fn read_blob_oid(&self, oid: &GitOid) -> Result<Vec<u8>, GitError> {
+        let mut guard = self.batch_cat_file.lock().expect("cat-file mutex");
+        if guard.is_none() {
+            *guard = Some(CatFileBatch::spawn(&self.git_dir)?);
+        }
+        let res = guard.as_mut().expect("populated").read_blob(oid);
+        if res.is_err() {
+            // Drop potentially desynced child stream before returning so the
+            // next call respawns a clean `git cat-file --batch` process.
+            *guard = None;
+        }
+        res
     }
 
     fn is_transient_shallow_race(stderr: &str) -> bool {
@@ -605,7 +750,7 @@ impl BareGitTree {
 
         let mut symlink_targets = BTreeMap::new();
         for (spath, boid) in symlink_paths {
-            let bytes = git.run_local(&["cat-file", "blob", &boid.to_hex()])?;
+            let bytes = git.read_blob_oid(&boid)?;
             let target = String::from_utf8(bytes)
                 .map_err(|e| GitError::Parse(format!("non-UTF-8 symlink `{spath}`: {e}")))?;
             symlink_targets.insert(spath, target);
@@ -691,12 +836,19 @@ impl SourceTree for BareGitTree {
             return Err(TreeError::MissingPath(path.clone()));
         }
         self.git
-            .run_local(&["cat-file", "blob", &ie.blob_oid.to_hex()])
+            .read_blob_oid(&ie.blob_oid)
             .map_err(|e| TreeError::Io(e.to_string()))
     }
 
     fn all_paths(&self) -> Result<Vec<RepoRelPath>, TreeError> {
         Ok(self.entries.keys().cloned().collect())
+    }
+
+    fn blob_identity(&self, path: &RepoRelPath) -> Option<BlobIdentity> {
+        self.entries
+            .get(path)
+            .filter(|ie| ie.kind == EntryKind::File)
+            .map(|ie| BlobIdentity::GitOid(ie.blob_oid))
     }
 }
 

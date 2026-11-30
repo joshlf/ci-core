@@ -3,6 +3,7 @@
 //! `review-rerun` state machine (`decide_review_rerun` + `O7` poll classifier).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -30,6 +31,47 @@ pub const MAX_PLAN_LIFETIME_SECS: u64 = 21_600;
 /// Threshold (`5h 50m`) below which `review-rerun` uses `/rerun-failed-jobs`
 /// rather than a full `/rerun` on `DataPin` `gate`-only blocks.
 pub const PARTIAL_RERUN_MAX_AGE_SECS: u64 = 21_000;
+
+/// Bounded worker-pool concurrency for read-only registry claim discovery.
+const MAX_CONCURRENT_REGISTRY_LOOKUPS: usize = 24;
+
+/// Runs `f` over `items` with up to `max_workers` scoped OS threads, returning
+/// outputs strictly in input order.
+fn parallel_map<T: Sync, R: Send>(
+    items: &[T],
+    max_workers: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    if items.len() <= 1 || max_workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next_idx = AtomicUsize::new(0);
+    let worker_count = items.len().min(max_workers);
+    let mut indexed: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..worker_count)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= items.len() {
+                            break;
+                        }
+                        local.push((idx, f(&items[idx])));
+                    }
+                    local
+                })
+            })
+            .collect();
+        let mut combined = Vec::with_capacity(items.len());
+        for h in handles {
+            combined.extend(h.join().expect("registry lookup worker panicked"));
+        }
+        combined
+    });
+    indexed.sort_by_key(|(idx, _)| *idx);
+    indexed.into_iter().map(|(_, r)| r).collect()
+}
 
 /// Upstream GitHub Actions job conclusion/result supplied to `evaluate_gate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -712,6 +754,21 @@ pub fn build_plan(
         (Vec<ImageId>, String, Platform, ImageRecipePreimage),
     > = BTreeMap::new();
 
+    struct FetchedClaimPayload {
+        digest: Sha256Digest,
+        raw_claim_bytes: Vec<u8>,
+        bundle_bytes: Vec<u8>,
+        bundle_sha256: Sha256Digest,
+    }
+    struct PreparedImage {
+        img_id: ImageId,
+        runner: String,
+        platform: Platform,
+        preimage: ImageRecipePreimage,
+        recipe: Sha256Digest,
+        itag: LookupTag,
+    }
+    let mut prep_images = Vec::with_capacity(needed_image_ids.len());
     for img_id in needed_image_ids {
         let ispec = target_cfg
             .images
@@ -720,57 +777,90 @@ pub fn build_plan(
         let preimage = validated_target.image_recipe_preimage(target_cfg, &img_id)?;
         let recipe = preimage.digest();
         let itag = LookupTag::image_claim(&recipe);
+        prep_images.push(PreparedImage {
+            img_id,
+            runner: ispec.runner.clone(),
+            platform: ispec.platform,
+            preimage,
+            recipe,
+            itag,
+        });
+    }
 
-        let mut reused_plan: Option<ImagePlan> = None;
-        if mode != RunMode::ForceExecuteAll
-            && let Ok(Some(raw_art)) = registry.fetch_claim_artifact(StoreTier::PublicCas, &itag)
-            && let Ok(vc) = verify_offline(
-                &itag,
+    let fetched_images: Vec<Option<FetchedClaimPayload>> = if mode == RunMode::ForceExecuteAll {
+        (0..prep_images.len()).map(|_| None).collect()
+    } else {
+        parallel_map(&prep_images, MAX_CONCURRENT_REGISTRY_LOOKUPS, |item| {
+            let raw_art = registry
+                .fetch_claim_artifact(StoreTier::PublicCas, &item.itag)
+                .ok()??;
+            let vc = verify_offline(
+                &item.itag,
                 &raw_art.claim_bytes,
                 &raw_art.bundle_bytes,
                 eff_signer,
                 evaluated_at,
             )
-            && let Claim::Image {
+            .ok()?;
+            let Claim::Image {
                 recipe: cr,
                 manifest,
             } = vc.claim()
-            && cr == &recipe
-            && registry
-                .head_oci_manifest_by_digest(StoreTier::PublicCas, manifest)
-                .unwrap_or(false)
-        {
-            let b_sha = Sha256Digest::hash_bytes(&raw_art.bundle_bytes);
-            bundles.insert(b_sha, raw_art.bundle_bytes);
-            reused_plan = Some(ImagePlan::Reused {
-                recipe,
-                manifest: *manifest,
+            else {
+                return None;
+            };
+            if cr != &item.recipe
+                || !registry
+                    .head_oci_manifest_by_digest(StoreTier::PublicCas, manifest)
+                    .unwrap_or(false)
+            {
+                return None;
+            }
+            let bundle_sha256 = Sha256Digest::hash_bytes(&raw_art.bundle_bytes);
+            Some(FetchedClaimPayload {
+                digest: *manifest,
                 raw_claim_bytes: raw_art.claim_bytes,
-                bundle_sha256: b_sha,
-            });
-        }
+                bundle_bytes: raw_art.bundle_bytes,
+                bundle_sha256,
+            })
+        })
+    };
 
-        if let Some(rp) = reused_plan {
-            images.insert(img_id, rp);
+    for (item, fetched) in prep_images.into_iter().zip(fetched_images) {
+        if let Some(payload) = fetched {
+            bundles.insert(payload.bundle_sha256, payload.bundle_bytes);
+            images.insert(
+                item.img_id,
+                ImagePlan::Reused {
+                    recipe: item.recipe,
+                    manifest: payload.digest,
+                    raw_claim_bytes: payload.raw_claim_bytes,
+                    bundle_sha256: payload.bundle_sha256,
+                },
+            );
         } else {
+            let img_id = item.img_id;
+            let preimage = item.preimage;
+            let runner = item.runner;
+            let platform = item.platform;
             pending_by_recipe
-                .entry(recipe)
+                .entry(item.recipe)
                 .and_modify(|(ids, _, _, _)| ids.push(img_id.clone()))
                 .or_insert_with(|| {
                     (
                         vec![img_id.clone()],
-                        ispec.runner.clone(),
-                        ispec.platform,
+                        runner.clone(),
+                        platform,
                         preimage.clone(),
                     )
                 });
             images.insert(
                 img_id,
                 ImagePlan::PendingBuild {
-                    recipe,
+                    recipe: item.recipe,
                     preimage,
-                    runner: ispec.runner.clone(),
-                    platform: ispec.platform,
+                    runner,
+                    platform,
                 },
             );
         }
@@ -807,18 +897,26 @@ pub fn build_plan(
     let mut reused_checks: BTreeMap<CheckId, ReusedCheckReceipt> = BTreeMap::new();
     let mut provisional_scheduled: BTreeMap<CheckId, ProvisionalCheckEntry> = BTreeMap::new();
 
-    for cid in &required_ids {
+    struct PreparedCheck<'a> {
+        cid: CheckId,
+        cspec: &'a crate::config::CheckSpec,
+        action_preimage: ActionPreimage,
+        cache_preimages: ProvisionalCacheMap,
+        lookup: Option<(Sha256Digest, LookupTag)>,
+    }
+    let mut prep_checks = Vec::with_capacity(required_ids.len());
+    for cid in required_ids {
         let cspec = target_cfg
-            .check(cid)
+            .check(&cid)
             .ok_or_else(|| format!("missing check `{cid}`"))?;
-        let action_preimage = validated_target.action_preimage(target_cfg, cid)?;
+        let action_preimage = validated_target.action_preimage(target_cfg, &cid)?;
         let mut cache_preimages = BTreeMap::new();
         for slot in &cspec.caches {
             let slot_spec = target_cfg
                 .caches
                 .get(slot)
                 .ok_or_else(|| format!("missing cache slot `{slot}`"))?;
-            let cpre = validated_target.cache_key_preimage(target_cfg, cid, slot)?;
+            let cpre = validated_target.cache_key_preimage(target_cfg, &cid, slot)?;
             cache_preimages.insert(
                 slot.clone(),
                 (
@@ -829,68 +927,108 @@ pub fn build_plan(
                 ),
             );
         }
-
-        let mut reused_receipt: Option<ReusedCheckReceipt> = None;
-        if mode != RunMode::ForceExecuteAll
+        let lookup = if mode != RunMode::ForceExecuteAll
             && let Some(ImagePlan::Reused { manifest, .. }) = images.get(&cspec.image)
         {
             let expected_action = action_preimage.finalize(manifest);
             let atag = LookupTag::check_claim(&expected_action);
-            if let Ok(Some(raw_art)) = registry.fetch_claim_artifact(StoreTier::PublicCas, &atag)
-                && let Ok(vc) = verify_offline(
-                    &atag,
-                    &raw_art.claim_bytes,
-                    &raw_art.bundle_bytes,
-                    eff_signer,
-                    evaluated_at,
-                )
-                && let Claim::Check {
-                    action, outputs, ..
-                } = vc.claim()
-            {
-                let outputs_match = action == &expected_action
-                    && outputs.len() == cspec.outputs.len()
-                    && cspec.outputs.iter().all(|(oname, ospec)| {
-                        outputs
-                            .get(oname)
-                            .is_some_and(|od| od.size_bytes <= ospec.max_bytes)
-                    });
-                // Enforce 6h (`MAX_PLAN_LIFETIME_SECS`) TTL margin so a
-                // receipt reused during `plan` cannot expire before `gate`.
-                let ttl_ok = match cspec.max_age_days {
-                    None => true,
-                    Some(days) => {
-                        evaluated_at
-                            .saturating_add(MAX_PLAN_LIFETIME_SECS)
-                            .saturating_sub(vc.signing_time())
-                            <= u64::from(days.get()) * 86_400
-                    }
-                };
-                if outputs_match && ttl_ok {
-                    let b_sha = Sha256Digest::hash_bytes(&raw_art.bundle_bytes);
-                    bundles.insert(b_sha, raw_art.bundle_bytes);
-                    reused_receipt = Some(ReusedCheckReceipt {
-                        check_id: cid.clone(),
-                        expected_action,
-                        raw_claim_bytes: raw_art.claim_bytes,
-                        bundle_sha256: b_sha,
-                    });
-                }
-            }
-        }
+            Some((expected_action, atag))
+        } else {
+            None
+        };
+        prep_checks.push(PreparedCheck {
+            cid,
+            cspec,
+            action_preimage,
+            cache_preimages,
+            lookup,
+        });
+    }
 
-        if let Some(rr) = reused_receipt {
-            reused_checks.insert(cid.clone(), rr);
+    let lookup_indices: Vec<usize> = prep_checks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| p.lookup.as_ref().map(|_| i))
+        .collect();
+    let fetched_check_hits =
+        parallel_map(&lookup_indices, MAX_CONCURRENT_REGISTRY_LOOKUPS, |&idx| {
+            let item = &prep_checks[idx];
+            let (expected_action, atag) = item.lookup.as_ref().expect("filtered to Some");
+            let raw_art = registry
+                .fetch_claim_artifact(StoreTier::PublicCas, atag)
+                .ok()??;
+            let vc = verify_offline(
+                atag,
+                &raw_art.claim_bytes,
+                &raw_art.bundle_bytes,
+                eff_signer,
+                evaluated_at,
+            )
+            .ok()?;
+            let Claim::Check {
+                action, outputs, ..
+            } = vc.claim()
+            else {
+                return None;
+            };
+            let outputs_match = action == expected_action
+                && outputs.len() == item.cspec.outputs.len()
+                && item.cspec.outputs.iter().all(|(oname, ospec)| {
+                    outputs
+                        .get(oname)
+                        .is_some_and(|od| od.size_bytes <= ospec.max_bytes)
+                });
+            // Enforce 6h (`MAX_PLAN_LIFETIME_SECS`) TTL margin so a
+            // receipt reused during `plan` cannot expire before `gate`.
+            let ttl_ok = match item.cspec.max_age_days {
+                None => true,
+                Some(days) => {
+                    evaluated_at
+                        .saturating_add(MAX_PLAN_LIFETIME_SECS)
+                        .saturating_sub(vc.signing_time())
+                        <= u64::from(days.get()) * 86_400
+                }
+            };
+            if !(outputs_match && ttl_ok) {
+                return None;
+            }
+            let bundle_sha256 = Sha256Digest::hash_bytes(&raw_art.bundle_bytes);
+            Some(FetchedClaimPayload {
+                digest: *expected_action,
+                raw_claim_bytes: raw_art.claim_bytes,
+                bundle_bytes: raw_art.bundle_bytes,
+                bundle_sha256,
+            })
+        });
+
+    let mut check_results: Vec<Option<FetchedClaimPayload>> =
+        (0..prep_checks.len()).map(|_| None).collect();
+    for (idx, hit) in lookup_indices.into_iter().zip(fetched_check_hits) {
+        check_results[idx] = hit;
+    }
+
+    for (item, hit) in prep_checks.into_iter().zip(check_results) {
+        if let Some(payload) = hit {
+            bundles.insert(payload.bundle_sha256, payload.bundle_bytes);
+            reused_checks.insert(
+                item.cid.clone(),
+                ReusedCheckReceipt {
+                    check_id: item.cid,
+                    expected_action: payload.digest,
+                    raw_claim_bytes: payload.raw_claim_bytes,
+                    bundle_sha256: payload.bundle_sha256,
+                },
+            );
         } else {
             provisional_scheduled.insert(
-                cid.clone(),
+                item.cid,
                 (
-                    cspec.image.clone(),
-                    cspec.runner.clone(),
-                    cspec.sandbox,
-                    cspec.shard_group.clone(),
-                    action_preimage,
-                    cache_preimages,
+                    item.cspec.image.clone(),
+                    item.cspec.runner.clone(),
+                    item.cspec.sandbox,
+                    item.cspec.shard_group.clone(),
+                    item.action_preimage,
+                    item.cache_preimages,
                 ),
             );
         }
@@ -1896,5 +2034,252 @@ pub fn decide_review_rerun(
             }
         }
         ReviewRerunDecision::NoOp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::config::{ChecksConfig, validate_config_against_tree};
+    use crate::store::{BlobDescriptor, BlobRef, BlobUploadStats, RawClaimArtifact, StoreError};
+    use crate::tree::InMemoryTree;
+    use crate::types::RepoRelPath;
+
+    #[test]
+    fn parallel_map_preserves_order_and_runs_concurrently() {
+        let active = AtomicUsize::new(0);
+        let max_active = AtomicUsize::new(0);
+        let inputs: Vec<usize> = (0..16).collect();
+        let out = parallel_map(&inputs, 8, |&i| {
+            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_active.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(((16 - i) * 3) as u64));
+            active.fetch_sub(1, Ordering::SeqCst);
+            i * 10 + 1
+        });
+        assert_eq!(out, inputs.iter().map(|i| i * 10 + 1).collect::<Vec<_>>());
+        assert!(
+            max_active.load(Ordering::SeqCst) >= 2,
+            "expected concurrent execution across workers"
+        );
+    }
+
+    struct ConcurrentSpyRegistry {
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+        calls: AtomicUsize,
+    }
+
+    impl Registry for ConcurrentSpyRegistry {
+        fn fetch_claim_artifact(
+            &self,
+            _tier: StoreTier,
+            tag: &LookupTag,
+        ) -> Result<Option<RawClaimArtifact>, StoreError> {
+            let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(cur, Ordering::SeqCst);
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            // Reverse sleep jitter to verify output ordering stays deterministic.
+            std::thread::sleep(Duration::from_millis(if n.is_multiple_of(2) {
+                12
+            } else {
+                4
+            }));
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            let _ = tag;
+            Ok(None)
+        }
+        fn head_oci_manifest_by_digest(
+            &self,
+            _tier: StoreTier,
+            _digest: &Sha256Digest,
+        ) -> Result<bool, StoreError> {
+            Ok(false)
+        }
+        fn fetch_oci_image_by_digest(
+            &self,
+            _tier: StoreTier,
+            _digest: &Sha256Digest,
+            _dest_layout_dir: &std::path::Path,
+        ) -> Result<Sha256Digest, StoreError> {
+            unreachable!()
+        }
+        fn fetch_blob_verified(
+            &self,
+            _tier: StoreTier,
+            _digest: &Sha256Digest,
+            _dest: &std::path::Path,
+            _max_bytes: u64,
+        ) -> Result<u64, StoreError> {
+            unreachable!()
+        }
+        fn push_untouched_oci_layout(
+            &self,
+            _tier: StoreTier,
+            _layout_dir: &std::path::Path,
+            _expected_manifest: &Sha256Digest,
+            _anchor_tag: &LookupTag,
+        ) -> Result<BlobUploadStats, StoreError> {
+            unreachable!()
+        }
+        fn upload_verified_blob(
+            &self,
+            _tier: StoreTier,
+            _path: &std::path::Path,
+            _expected_digest: &Sha256Digest,
+            _expected_size: u64,
+        ) -> Result<bool, StoreError> {
+            unreachable!()
+        }
+        fn blob_exists(
+            &self,
+            _tier: StoreTier,
+            _digest: &Sha256Digest,
+            _expected_size: u64,
+        ) -> Result<bool, StoreError> {
+            unreachable!()
+        }
+        fn oci_image_anchored(
+            &self,
+            _tier: StoreTier,
+            _anchor_tag: &LookupTag,
+            _expected_manifest: &Sha256Digest,
+        ) -> Result<bool, StoreError> {
+            unreachable!()
+        }
+        fn put_claim_artifact(
+            &self,
+            _tier: StoreTier,
+            _tag: &LookupTag,
+            _claim_bytes: &[u8],
+            _bundle_blob: &BlobRef,
+            _payload_blobs: &[BlobDescriptor],
+        ) -> Result<(), StoreError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn build_plan_parallel_registry_is_deterministic_across_runs() {
+        let s1 = "1111111111111111111111111111111111111111";
+        let mut toml_s = format!(
+            r#"schema_version = 1
+
+[repo]
+slug = "google/demo"
+id = 100
+owner_id = 200
+default_branch = "main"
+sigstore = "public_good"
+trusted_engine_workflow = "joshlf/ci-core/.github/workflows/ci.yml"
+trusted_engine_shas = ["{s1}"]
+
+[tcb]
+owner_user_ids = [10]
+non_tcb_workflows = []
+
+[tcb.caller]
+kind = "repo_ruleset"
+caller_workflows = [".github/workflows/ci.yml"]
+gate_check_name = "ci / gate"
+codeowners = ["@google/owners"]
+"#
+        );
+        for i in 0..8 {
+            toml_s.push_str(&format!(
+                r#"
+[images.img{i}]
+dockerfile = "ci/docker/d{i}.Dockerfile"
+runner = "ubuntu-24.04"
+platform = "linux/amd64"
+context = [{{ kind = "glob", include = ["ci/docker/d{i}.Dockerfile"] }}]
+"#
+            ));
+        }
+        for i in 0..8 {
+            toml_s.push_str(&format!(
+                r#"
+[[checks]]
+id = "chk-{i}"
+image = "img{i}"
+runner = "ubuntu-24.04"
+command = ["true"]
+inputs = [{{ kind = "glob", include = ["src/lib.rs"] }}]
+"#
+            ));
+        }
+
+        let mut tree = InMemoryTree::new();
+        tree.insert_file("ci/checks.toml", toml_s.as_bytes().to_vec());
+        tree.insert_file("src/lib.rs", b"pub fn ok() {}\n".to_vec());
+        for i in 0..8 {
+            tree.insert_file(
+                &format!("ci/docker/d{i}.Dockerfile"),
+                format!("FROM ubuntu@sha256:{:064x}\n", i + 1).into_bytes(),
+            );
+        }
+        let cfg_path = RepoRelPath::new("ci/checks.toml").unwrap();
+        let cfg = ChecksConfig::parse_toml(&toml_s, &cfg_path).unwrap();
+        let validated = validate_config_against_tree(&cfg, &tree).unwrap();
+        let spy = ConcurrentSpyRegistry {
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+        };
+        let ev = GitOid::from_hex(s1).unwrap();
+        let cfg_sha = Sha256Digest::hash_bytes(toml_s.as_bytes());
+        let (plan_a, bundles_a) = build_plan(
+            1,
+            UnixSecs(1_760_000_000),
+            TriggerEvent::MergeGroup,
+            false,
+            false,
+            "refs/heads/gh-readonly-queue/main/pr-1".to_owned(),
+            None,
+            ev,
+            None,
+            true,
+            cfg_sha,
+            cfg_sha,
+            None,
+            TcbPlan::NotRequired,
+            &cfg.repo.signer_policy().unwrap(),
+            &cfg,
+            &validated,
+            &spy,
+        )
+        .unwrap();
+        let (plan_b, bundles_b) = build_plan(
+            1,
+            UnixSecs(1_760_000_000),
+            TriggerEvent::MergeGroup,
+            false,
+            false,
+            "refs/heads/gh-readonly-queue/main/pr-1".to_owned(),
+            None,
+            ev,
+            None,
+            true,
+            cfg_sha,
+            cfg_sha,
+            None,
+            TcbPlan::NotRequired,
+            &cfg.repo.signer_policy().unwrap(),
+            &cfg,
+            &validated,
+            &spy,
+        )
+        .unwrap();
+        assert_eq!(plan_a, plan_b);
+        assert_eq!(bundles_a, bundles_b);
+        assert_eq!(plan_a.pending_images.len(), 8);
+        assert_eq!(plan_a.scheduled_checks.len(), 8);
+        assert!(
+            spy.max_active.load(Ordering::SeqCst) >= 2,
+            "expected concurrent image claim lookups"
+        );
     }
 }

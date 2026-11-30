@@ -13,7 +13,8 @@ use crate::cargo_static::discover_cargo_configs_from_dir;
 use crate::config::{ChecksConfig, InputSelector, expand_selectors_in_tree};
 use crate::store::{MergeQueueEntry, MergeQueueEntryState, PrReview, PrReviewState};
 use crate::tree::{
-    EntryKind, SourceTree, TreeEntry, TreeError, compile_selector_globset, resolve_in_tree,
+    BlobIdentity, CachingSourceTree, EntryKind, SourceTree, TreeEntry, TreeError,
+    compile_selector_globset, resolve_in_tree,
 };
 use crate::types::{
     CallerMode, CodeOwnerPrincipal, ControlPlanePolicy, ControlPlaneTransition, GitOid,
@@ -1999,6 +2000,44 @@ pub fn verify_engine_workflows(
     Ok(*distinct_shas.iter().next().expect("len == 1"))
 }
 
+fn blobs_differ(
+    tree_a: &dyn SourceTree,
+    tree_b: &dyn SourceTree,
+    path: &RepoRelPath,
+) -> Result<bool, TreeError> {
+    // Same-variant identities are deterministic functions of the file bytes,
+    // so they decide equality in both directions without reading either blob.
+    // Anything else (a missing identity or mismatched variants) compares bytes.
+    match (tree_a.blob_identity(path), tree_b.blob_identity(path)) {
+        (Some(BlobIdentity::GitOid(a)), Some(BlobIdentity::GitOid(b))) => Ok(a != b),
+        (Some(BlobIdentity::Sha256(a)), Some(BlobIdentity::Sha256(b))) => Ok(a != b),
+        _ => Ok(tree_a.read_blob(path)? != tree_b.read_blob(path)?),
+    }
+}
+
+fn compute_joined_tcb_dedup<'a>(
+    cfgs: impl IntoIterator<Item = &'a ChecksConfig>,
+    config_path: &RepoRelPath,
+    trees: &[&dyn SourceTree],
+    pin_validation_tree: &dyn SourceTree,
+) -> Result<Vec<EffectiveTcbMap>, TcbError> {
+    let mut seen_cfgs: Vec<&ChecksConfig> = Vec::new();
+    let mut maps = Vec::new();
+    for cfg in cfgs {
+        if seen_cfgs.contains(&cfg) {
+            continue;
+        }
+        seen_cfgs.push(cfg);
+        maps.push(compute_effective_tcb(
+            cfg,
+            config_path,
+            trees,
+            pin_validation_tree,
+        )?);
+    }
+    Ok(maps)
+}
+
 /// Computes symmetric path differences (`--no-renames` equivalent) between two
 /// `SourceTree` snapshots.
 pub fn diff_trees_paths(
@@ -2021,9 +2060,7 @@ pub fn diff_trees_paths(
             changed.insert(p);
             continue;
         }
-        if matches!(ea, Some(TreeEntry::Regular { .. }))
-            && tree_a.read_blob(&p)? != tree_b.read_blob(&p)?
-        {
+        if matches!(ea, Some(TreeEntry::Regular { .. })) && blobs_differ(tree_a, tree_b, &p)? {
             changed.insert(p);
         }
     }
@@ -2115,14 +2152,17 @@ pub fn evaluate_pr_tcb(
     reviews: &[PrReview],
     caller_or_engine_blocked_under_live: bool,
 ) -> Result<TcbPlan, TcbError> {
-    let trees: [&dyn SourceTree; 2] = [base_tree, event_tree];
-    let maps = [
-        compute_effective_tcb(live_cfg, config_path, &trees, event_tree)?,
-        compute_effective_tcb(base_cfg, config_path, &trees, event_tree)?,
-        compute_effective_tcb(candidate_cfg, config_path, &trees, event_tree)?,
-    ];
+    let cached_base = CachingSourceTree::new(base_tree);
+    let cached_event = CachingSourceTree::new(event_tree);
+    let trees: [&dyn SourceTree; 2] = [&cached_base, &cached_event];
+    let maps = compute_joined_tcb_dedup(
+        [live_cfg, base_cfg, candidate_cfg],
+        config_path,
+        &trees,
+        &cached_event,
+    )?;
 
-    let changed = diff_trees_paths(base_tree, event_tree)?;
+    let changed = diff_trees_paths(&cached_base, &cached_event)?;
     let mut exec_changed = Vec::new();
     let mut pin_changed = Vec::new();
     for p in &changed {
@@ -2151,8 +2191,8 @@ pub fn evaluate_pr_tcb(
                 paths: NonEmptyVec::new(exec_changed).expect("non-empty"),
             });
         }
-        validate_workflows(event_tree, candidate_cfg)?;
-        validate_codeowners(event_tree, candidate_cfg, config_path)?;
+        validate_workflows(&cached_event, candidate_cfg)?;
+        validate_codeowners(&cached_event, candidate_cfg, config_path)?;
         return Ok(TcbPlan::RequiresOwnerApproval {
             required_prs: NonEmptyVec::singleton((pr_number, pr_head_sha)),
             control_plane_transition: if approved { tr } else { None },
@@ -2203,6 +2243,14 @@ pub fn evaluate_merge_group_tcb(
         ));
     }
     let k = chain_trees.len() - 1;
+    let cached_chain_owned: Vec<CachingSourceTree<'_>> = chain_trees
+        .iter()
+        .map(|t| CachingSourceTree::new(*t))
+        .collect();
+    let cached_chain: Vec<&dyn SourceTree> = cached_chain_owned
+        .iter()
+        .map(|c| c as &dyn SourceTree)
+        .collect();
 
     let parse_cfg_in = |t: &dyn SourceTree| -> Result<ChecksConfig, TcbError> {
         let bytes = t.read_blob(config_path)?;
@@ -2212,9 +2260,9 @@ pub fn evaluate_merge_group_tcb(
             .map_err(|e| TcbError::MergeGroupRejected(format!("checks.toml error: {e}")))
     };
 
-    let mut parsed_opt_cfgs: Vec<Option<ChecksConfig>> = Vec::with_capacity(chain_trees.len());
+    let mut parsed_opt_cfgs: Vec<Option<ChecksConfig>> = Vec::with_capacity(cached_chain.len());
     let mut seen_cfg = false;
-    for (idx, t) in chain_trees.iter().enumerate() {
+    for (idx, t) in cached_chain.iter().enumerate() {
         ensure_no_symlink_at_or_ancestors(*t, config_path, true)?;
         if t.kind_of(config_path)?.is_some() {
             seen_cfg = true;
@@ -2241,28 +2289,21 @@ pub fn evaluate_merge_group_tcb(
         .collect();
 
     // Step 3: Revert-Proof Global Stepwise Fast Path across `S_0..S_k`.
-    let mut fast_maps = Vec::with_capacity(chain_cfgs.len() + 1);
-    fast_maps.push(compute_effective_tcb(
-        live_cfg,
+    let fast_maps = compute_joined_tcb_dedup(
+        std::iter::once(live_cfg).chain(chain_cfgs.iter()),
         config_path,
-        chain_trees,
-        chain_trees[k],
-    )?);
-    for c in &chain_cfgs {
-        fast_maps.push(compute_effective_tcb(
-            c,
-            config_path,
-            chain_trees,
-            chain_trees[k],
-        )?);
-    }
+        &cached_chain,
+        cached_chain[k],
+    )?;
+    let mut step_diffs: Vec<Option<BTreeSet<RepoRelPath>>> = vec![None; k + 1];
     let mut any_step_touched_tcb_or_pin = false;
     for r in 1..=k {
-        let step_diff = diff_trees_paths(chain_trees[r - 1], chain_trees[r])?;
-        if step_diff
+        let step_diff = diff_trees_paths(cached_chain[r - 1], cached_chain[r])?;
+        let hit = step_diff
             .iter()
-            .any(|p| classify_under_joined_tcb(&fast_maps, p) != PathTrustClass::Untrusted)
-        {
+            .any(|p| classify_under_joined_tcb(&fast_maps, p) != PathTrustClass::Untrusted);
+        step_diffs[r] = Some(step_diff);
+        if hit {
             any_step_touched_tcb_or_pin = true;
             break;
         }
@@ -2370,26 +2411,21 @@ pub fn evaluate_merge_group_tcb(
 
     // Step 5b: Stepwise intra- and inter-PR classification across `T_all = S_p..S_k`
     // and `C_all = { live_cfg } ∪ { cfg(T) | T ∈ T_all }`.
-    let t_all = &chain_trees[p..=k];
+    let t_all = &cached_chain[p..=k];
     let c_all = &chain_cfgs[p..=k];
-    validate_workflows(chain_trees[k], &chain_cfgs[k])?;
-    validate_codeowners(chain_trees[k], &chain_cfgs[k], config_path)?;
+    validate_workflows(cached_chain[k], &chain_cfgs[k])?;
+    validate_codeowners(cached_chain[k], &chain_cfgs[k], config_path)?;
 
-    let mut step_maps = Vec::with_capacity(c_all.len() + 1);
-    step_maps.push(compute_effective_tcb(
-        live_cfg,
-        config_path,
-        t_all,
-        chain_trees[k],
-    )?);
-    for c in c_all {
-        step_maps.push(compute_effective_tcb(
-            c,
+    let step_maps = if p == 0 {
+        fast_maps
+    } else {
+        compute_joined_tcb_dedup(
+            std::iter::once(live_cfg).chain(c_all.iter()),
             config_path,
             t_all,
-            chain_trees[k],
-        )?);
-    }
+            cached_chain[k],
+        )?
+    };
 
     let tr =
         ControlPlaneTransition::new(chain_cfgs[p].control_plane(), chain_cfgs[k].control_plane());
@@ -2399,8 +2435,14 @@ pub fn evaluate_merge_group_tcb(
         let mut pr_touches_exec = false;
         let mut pr_touches_pin = false;
         for t_idx in (*s_a + 1)..=*s_b {
-            let step_diff = diff_trees_paths(chain_trees[t_idx - 1], chain_trees[t_idx])?;
-            for path in &step_diff {
+            let step_diff = match &step_diffs[t_idx] {
+                Some(cached) => cached,
+                None => {
+                    let computed = diff_trees_paths(cached_chain[t_idx - 1], cached_chain[t_idx])?;
+                    step_diffs[t_idx].insert(computed)
+                }
+            };
+            for path in step_diff {
                 match classify_under_joined_tcb(&step_maps, path) {
                     PathTrustClass::ExecutableTcb => pr_touches_exec = true,
                     PathTrustClass::DataPin => pr_touches_pin = true,
@@ -2414,7 +2456,7 @@ pub fn evaluate_merge_group_tcb(
         if !pr_touches_exec && pr_touches_pin {
             for pid in chain_cfgs[*s_b].pins.keys() {
                 if chain_cfgs[*s_b]
-                    .evaluate_pin(chain_trees[*s_b], pid)
+                    .evaluate_pin(cached_chain[*s_b], pid)
                     .is_err()
                 {
                     pr_touches_exec = true;

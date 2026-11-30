@@ -603,6 +603,7 @@ pub struct GhcrRegistry {
     cache_host_and_repo: (String, String),
     source_repo_url: String,
     bearer_credential: Option<String>,
+    token_fetch_lock: Mutex<()>,
     token_cache: Mutex<BTreeMap<(String, String), String>>,
     realm_cache: Mutex<BTreeMap<String, (String, Option<String>)>>,
     uploaded_bundles: Mutex<BTreeSet<(StoreTier, Sha256Digest)>>,
@@ -635,6 +636,7 @@ impl GhcrRegistry {
             cache_host_and_repo: Self::split_registry_uri(cache_repo_uri)?,
             source_repo_url: slug.source_repo_url(),
             bearer_credential: bearer_credential.filter(|t| !t.trim().is_empty()),
+            token_fetch_lock: Mutex::new(()),
             token_cache: Mutex::new(BTreeMap::new()),
             realm_cache: Mutex::new(BTreeMap::new()),
             uploaded_bundles: Mutex::new(BTreeSet::new()),
@@ -712,6 +714,12 @@ impl GhcrRegistry {
         }
         if use_auth && self.bearer_credential.is_none() {
             return Ok(None);
+        }
+        // Serialize cold token exchange across worker threads so parallel plan
+        // lookups reuse the first fetched JWT rather than stampeding `/token`.
+        let _fetch_guard = self.token_fetch_lock.lock().expect("mutex");
+        if let Some(tok) = self.token_cache.lock().expect("mutex").get(&key).cloned() {
+            return Ok(Some(tok));
         }
 
         let (realm, service_opt) = self.resolve_token_endpoint(host)?;
@@ -863,10 +871,102 @@ impl GhcrRegistry {
         digest: &Sha256Digest,
         max_bytes: u64,
     ) -> Result<Vec<u8>, StoreError> {
-        let tmp =
-            tempfile::NamedTempFile::new().map_err(|e| StoreError::InvalidFormat(e.to_string()))?;
-        self.fetch_blob_verified(tier, digest, tmp.path(), max_bytes)?;
-        fs::read(tmp.path()).map_err(|e| StoreError::InvalidFormat(e.to_string()))
+        let mut out = Vec::new();
+        self.stream_verified_blob(tier, digest, max_bytes, |resp| {
+            out.clear();
+            verify_response_stream(resp, digest, max_bytes, &mut out)
+        })?;
+        Ok(out)
+    }
+
+    fn stream_verified_blob<F>(
+        &self,
+        tier: StoreTier,
+        digest: &Sha256Digest,
+        max_bytes: u64,
+        mut consume: F,
+    ) -> Result<u64, StoreError>
+    where
+        F: FnMut(&mut reqwest::blocking::Response) -> Result<u64, StoreError>,
+    {
+        let (host, repo) = self.tier_coords(tier);
+        let url = format!("https://{host}/v2/{repo}/blobs/sha256:{}", digest.to_hex());
+        let tok = self.pull_token(tier)?;
+        let mut attempt_once = || -> Result<u64, StoreError> {
+            let mut req = self.api_client.get(&url);
+            if let Some(ref t) = tok {
+                req = req.header("Authorization", format!("Bearer {t}"));
+            }
+            let mut resp = req
+                .send()
+                .map_err(|e| StoreError::Transient(e.to_string()))?;
+
+            // Never forward `Authorization` across `307` CDN blob redirects.
+            if resp.status().is_redirection() {
+                let loc = resp
+                    .headers()
+                    .get("location")
+                    .and_then(|h| h.to_str().ok())
+                    .ok_or_else(|| StoreError::InvalidFormat("307 without Location".to_owned()))?
+                    .to_owned();
+                let resolved = resolve_oci_location(host, &url, &loc)?;
+                resp = self
+                    .redirect_no_auth_client
+                    .get(resolved)
+                    .send()
+                    .map_err(|e| StoreError::Transient(e.to_string()))?;
+            }
+
+            let st = resp.status();
+            if st == StatusCode::NOT_FOUND {
+                return Err(StoreError::NotFound(format!("blob `{digest}` not found")));
+            }
+            if matches!(st, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                return Err(StoreError::Unauthorized(format!(
+                    "blob `{digest}` unauthorized (HTTP {st})"
+                )));
+            }
+            if st.is_server_error() || st == StatusCode::TOO_MANY_REQUESTS {
+                return Err(StoreError::Transient(format!(
+                    "blob `{digest}` returned HTTP {st}"
+                )));
+            }
+            if !st.is_success() {
+                return Err(StoreError::InvalidFormat(format!(
+                    "blob `{digest}` failed with HTTP {st}"
+                )));
+            }
+            consume(&mut resp)
+        };
+
+        // The client timeout bounds each read of the body, not the whole
+        // download, so multi-GiB layers need no per-request deadline here.
+        let attempt = Cell::new(0u32);
+        (|| -> Result<u64, StoreError> {
+            attempt.set(attempt.get() + 1);
+            let t0 = Instant::now();
+            let res = attempt_once();
+            match &res {
+                Ok(total) if *total >= LARGE_BLOB_LOG_BYTES => eprintln!(
+                    "ghcr: blob {} ({}): download attempt {} took {:.1}s",
+                    digest.prefix16(),
+                    mib(*total),
+                    attempt.get(),
+                    t0.elapsed().as_secs_f64(),
+                ),
+                Err(e) if max_bytes >= LARGE_BLOB_LOG_BYTES => eprintln!(
+                    "ghcr: blob {}: download attempt {} failed after {:.1}s: {e}",
+                    digest.prefix16(),
+                    attempt.get(),
+                    t0.elapsed().as_secs_f64(),
+                ),
+                _ => {}
+            }
+            res
+        })
+        .retry(oci_retry_policy())
+        .when(|e| matches!(e, StoreError::Transient(_)))
+        .call()
     }
 
     /// Uploads a blob unless `HEAD` shows the registry already holds it.
@@ -1158,131 +1258,27 @@ impl Registry for GhcrRegistry {
         dest: &Path,
         max_bytes: u64,
     ) -> Result<u64, StoreError> {
-        let (host, repo) = self.tier_coords(tier);
-        let url = format!("https://{host}/v2/{repo}/blobs/sha256:{}", digest.to_hex());
-        let tok = self.pull_token(tier)?;
-        // One `GET` attempt; the retry loop below wraps it with logging.
-        let attempt_once = || -> Result<u64, StoreError> {
-            let mut req = self.api_client.get(&url);
-            if let Some(ref t) = tok {
-                req = req.header("Authorization", format!("Bearer {t}"));
-            }
-            let mut resp = req
-                .send()
-                .map_err(|e| StoreError::Transient(e.to_string()))?;
-
-            // Never forward `Authorization` across `307` CDN blob redirects.
-            if resp.status().is_redirection() {
-                let loc = resp
-                    .headers()
-                    .get("location")
-                    .and_then(|h| h.to_str().ok())
-                    .ok_or_else(|| StoreError::InvalidFormat("307 without Location".to_owned()))?
-                    .to_owned();
-                let resolved = resolve_oci_location(host, &url, &loc)?;
-                resp = self
-                    .redirect_no_auth_client
-                    .get(resolved)
-                    .send()
-                    .map_err(|e| StoreError::Transient(e.to_string()))?;
-            }
-
-            let st = resp.status();
-            if st == StatusCode::NOT_FOUND {
-                return Err(StoreError::NotFound(format!("blob `{digest}` not found")));
-            }
-            if matches!(st, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                return Err(StoreError::Unauthorized(format!(
-                    "blob `{digest}` unauthorized (HTTP {st})"
-                )));
-            }
-            if st.is_server_error() || st == StatusCode::TOO_MANY_REQUESTS {
-                return Err(StoreError::Transient(format!(
-                    "blob `{digest}` returned HTTP {st}"
-                )));
-            }
-            if !st.is_success() {
-                return Err(StoreError::InvalidFormat(format!(
-                    "blob `{digest}` failed with HTTP {st}"
-                )));
-            }
-
+        self.stream_verified_blob(tier, digest, max_bytes, |resp| {
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(|e| StoreError::InvalidFormat(e.to_string()))?;
             }
             let tmp_dest = dest.with_extension("part");
             let mut out_file =
                 File::create(&tmp_dest).map_err(|e| StoreError::InvalidFormat(e.to_string()))?;
-            let mut hasher = Sha256::new();
-            let mut total = 0u64;
-            let mut buf = [0u8; 65_536];
-            loop {
-                let n = resp.read(&mut buf).map_err(|e| {
+            let total = match verify_response_stream(resp, digest, max_bytes, &mut out_file) {
+                Ok(n) => n,
+                Err(e) => {
                     let _ = fs::remove_file(&tmp_dest);
-                    StoreError::Transient(e.to_string())
-                })?;
-                if n == 0 {
-                    break;
+                    return Err(e);
                 }
-                total += n as u64;
-                if total > max_bytes {
-                    let _ = fs::remove_file(&tmp_dest);
-                    return Err(StoreError::DigestMismatch(format!(
-                        "blob `{digest}` exceeded max_bytes {max_bytes}"
-                    )));
-                }
-                hasher.update(&buf[..n]);
-                out_file.write_all(&buf[..n]).map_err(|e| {
-                    let _ = fs::remove_file(&tmp_dest);
-                    StoreError::InvalidFormat(e.to_string())
-                })?;
-            }
+            };
             out_file
                 .sync_all()
                 .map_err(|e| StoreError::InvalidFormat(e.to_string()))?;
             drop(out_file);
-
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&hasher.finalize());
-            let actual = Sha256Digest::from_bytes(arr);
-            if &actual != digest {
-                let _ = fs::remove_file(&tmp_dest);
-                return Err(StoreError::DigestMismatch(format!(
-                    "downloaded blob hashed to `{actual}` != `{digest}`"
-                )));
-            }
             fs::rename(&tmp_dest, dest).map_err(|e| StoreError::InvalidFormat(e.to_string()))?;
             Ok(total)
-        };
-
-        // The client timeout bounds each read of the body, not the whole
-        // download, so multi-GiB layers need no per-request deadline here.
-        let attempt = Cell::new(0u32);
-        (|| -> Result<u64, StoreError> {
-            attempt.set(attempt.get() + 1);
-            let t0 = Instant::now();
-            let res = attempt_once();
-            match &res {
-                Ok(total) if *total >= LARGE_BLOB_LOG_BYTES => eprintln!(
-                    "ghcr: blob {} ({}): download attempt {} took {:.1}s",
-                    digest.prefix16(),
-                    mib(*total),
-                    attempt.get(),
-                    t0.elapsed().as_secs_f64(),
-                ),
-                Err(e) if max_bytes >= LARGE_BLOB_LOG_BYTES => eprintln!(
-                    "ghcr: blob {}: download attempt {} failed after {:.1}s: {e}",
-                    digest.prefix16(),
-                    attempt.get(),
-                    t0.elapsed().as_secs_f64(),
-                ),
-                _ => {}
-            }
-            res
         })
-        .retry(oci_retry_policy())
-        .when(|e| matches!(e, StoreError::Transient(_)))
-        .call()
     }
 
     fn push_untouched_oci_layout(
@@ -1811,6 +1807,43 @@ impl Registry for InMemoryRegistry {
     }
 }
 
+fn verify_response_stream<W: Write>(
+    resp: &mut reqwest::blocking::Response,
+    digest: &Sha256Digest,
+    max_bytes: u64,
+    sink: &mut W,
+) -> Result<u64, StoreError> {
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = resp
+            .read(&mut buf)
+            .map_err(|e| StoreError::Transient(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > max_bytes {
+            return Err(StoreError::DigestMismatch(format!(
+                "blob `{digest}` exceeded max_bytes {max_bytes}"
+            )));
+        }
+        hasher.update(&buf[..n]);
+        sink.write_all(&buf[..n])
+            .map_err(|e| StoreError::InvalidFormat(e.to_string()))?;
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&hasher.finalize());
+    let actual = Sha256Digest::from_bytes(arr);
+    if &actual != digest {
+        return Err(StoreError::DigestMismatch(format!(
+            "downloaded blob hashed to `{actual}` != `{digest}`"
+        )));
+    }
+    Ok(total)
+}
+
 fn copy_dir_recursive_strict(src: &Path, dst: &Path) -> Result<(), StoreError> {
     fs::create_dir_all(dst).map_err(|e| StoreError::InvalidFormat(e.to_string()))?;
     for ent_res in fs::read_dir(src).map_err(|e| StoreError::InvalidFormat(e.to_string()))? {
@@ -1853,5 +1886,11 @@ mod tests {
         assert_eq!(secs(u64::MAX), 2700);
         // Every blob gets at least the old 120 s client timeout.
         assert!(blob_put_timeout(0) > Duration::from_secs(120));
+    }
+
+    #[test]
+    fn ghcr_registry_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<GhcrRegistry>();
     }
 }

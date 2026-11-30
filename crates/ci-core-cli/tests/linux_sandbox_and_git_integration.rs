@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ci_core_cli::ghcr::{InMemoryRegistry, normalize_docker_save_to_pure_oci, verify_oci_layout};
-use ci_core_cli::git_bare::{BareGitSliceReplayer, HardenedBareGit, LocalWorktree};
+use ci_core_cli::git_bare::{BareGitSliceReplayer, BareGitTree, HardenedBareGit, LocalWorktree};
 use ci_core_cli::sandbox::{
     ContainerRuntime, SandboxLaunchSpec, build_sandbox_env, capture_declared_outputs,
     extract_tar_stripping_special, hydrate_cache_archive, pack_cache_archive, resolve_bwrap_binary,
@@ -25,7 +25,8 @@ use ci_core_model::store::{
     BlobDescriptor, BlobRef, MergeMethod, MergeQueueEntry, MergeQueueEntryState, Registry,
     StoreTier,
 };
-use ci_core_model::tcb::CommitSliceReplayer;
+use ci_core_model::tcb::{CommitSliceReplayer, diff_trees_paths};
+use ci_core_model::tree::SourceTree;
 use ci_core_model::types::{
     AbsUnixPath, CacheSlotId, Claim, GitOid, LookupTag, NonEmptyVec, OutputDigest, OutputName,
     PinId, PinKey, RegistryIndexUrl, RepoRelPath, Sha256Digest, SignerPolicy, SigstoreRoot,
@@ -1446,4 +1447,67 @@ fn globset_link_header_www_authenticate_uname_and_openat2_materialization_work()
         Some("data.txt")
     );
     assert!(work.join("target").is_dir());
+}
+
+#[test]
+fn bare_git_tree_batch_and_blob_identity_soundness() {
+    let td = tempfile::tempdir().unwrap();
+    let src = td.path().join("src-repo");
+    fs::create_dir_all(&src).unwrap();
+    git_cmd(&src, &["init", "-b", "main"]);
+
+    fs::write(src.join("unchanged.txt"), b"same content\n").unwrap();
+    fs::write(src.join("empty.txt"), b"").unwrap();
+    fs::write(src.join("mode_flip.sh"), b"#!/bin/sh\necho hi\n").unwrap();
+    fs::write(src.join("edit.txt"), b"before\n").unwrap();
+    fs::write(src.join("removed.txt"), b"gone\n").unwrap();
+    symlink("unchanged.txt", src.join("sym_same")).unwrap();
+    symlink("unchanged.txt", src.join("sym_edit")).unwrap();
+    git_cmd(&src, &["add", "."]);
+    git_cmd(&src, &["commit", "-m", "base"]);
+    let base_oid = GitOid::from_hex(&git_cmd(&src, &["rev-parse", "HEAD"])).unwrap();
+
+    fs::set_permissions(src.join("mode_flip.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(src.join("edit.txt"), b"after\n").unwrap();
+    fs::write(src.join("added.txt"), b"new\n").unwrap();
+    fs::remove_file(src.join("removed.txt")).unwrap();
+    fs::remove_file(src.join("sym_edit")).unwrap();
+    symlink("added.txt", src.join("sym_edit")).unwrap();
+    git_cmd(&src, &["add", "-A"]);
+    git_cmd(&src, &["commit", "-m", "next"]);
+    let head_oid = GitOid::from_hex(&git_cmd(&src, &["rev-parse", "HEAD"])).unwrap();
+
+    let git = HardenedBareGit::open_existing(src.join(".git")).unwrap();
+    let t_base = BareGitTree::from_commit(git.clone(), &base_oid).unwrap();
+    let t_head = BareGitTree::from_commit(git.clone(), &head_oid).unwrap();
+
+    let p = |s: &str| RepoRelPath::new(s).unwrap();
+    // Persistent `--batch` handles empty 0-byte blobs and regular files.
+    assert_eq!(t_base.read_blob(&p("empty.txt")).unwrap(), b"");
+    assert_eq!(t_head.read_blob(&p("edit.txt")).unwrap(), b"after\n");
+
+    // Failed `--batch` lookup (missing OID) must reset stream cleanly without poisoning later reads.
+    let missing = GitOid::from_hex("ffffffffffffffffffffffffffffffffffffffff").unwrap();
+    assert!(git.read_blob_oid(&missing).is_err());
+    assert_eq!(t_base.read_blob(&p("edit.txt")).unwrap(), b"before\n");
+
+    // Mode flip keeps identical Git blob OID, yet `diff_trees_paths` must report it.
+    assert_eq!(
+        t_base.blob_identity(&p("mode_flip.sh")),
+        t_head.blob_identity(&p("mode_flip.sh"))
+    );
+    assert!(t_base.blob_identity(&p("mode_flip.sh")).is_some());
+    assert!(t_base.blob_identity(&p("sym_same")).is_none());
+
+    let diff = diff_trees_paths(&t_base, &t_head).unwrap();
+    let expected: BTreeSet<RepoRelPath> = [
+        p("mode_flip.sh"),
+        p("edit.txt"),
+        p("added.txt"),
+        p("removed.txt"),
+        p("sym_edit"),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(diff, expected);
 }
